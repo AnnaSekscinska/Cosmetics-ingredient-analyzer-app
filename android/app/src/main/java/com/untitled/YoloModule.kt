@@ -1,10 +1,12 @@
-
 package com.untitled
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.net.Uri
 import android.graphics.Paint
 
 import ai.onnxruntime.OnnxTensor
@@ -19,6 +21,7 @@ import com.facebook.react.bridge.ReactMethod
 
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.nio.FloatBuffer
 
 import kotlin.math.max
@@ -57,18 +60,68 @@ class YoloModule(
         val name: String
     )
 
-    private data class Frame(
-        val left: Float,
-        val top: Float,
-        val right: Float,
-        val bottom: Float
-    )
-
     @ReactMethod
     fun detectIngredients(
         imagePath: String,
         previewWidth: Double,
         previewHeight: Double,
+        photoOrientation: String,
+        promise: Promise
+    ) {
+        detectIngredientsInternal(
+            imagePath, previewWidth, previewHeight, photoOrientation,
+            fromGallery = false, promise = promise
+        )
+    }
+
+    @ReactMethod
+    fun detectGalleryIngredients(imageUri: String, promise: Promise) {
+        try {
+            val path = resolveGalleryImagePath(imageUri)
+            detectIngredientsInternal(
+                path, 1.0, 1.0, "auto",
+                fromGallery = true, promise = promise
+            )
+        } catch (e: Exception) {
+            promise.reject("GALLERY_IMAGE_ERROR", "Nie można otworzyć zdjęcia z galerii: ${e.message}", e)
+        }
+    }
+
+    private fun resolveGalleryImagePath(uriString: String): String {
+        require(uriString.isNotBlank()) { "Brak URI zdjęcia" }
+        val uri = Uri.parse(uriString)
+        return when (uri.scheme?.lowercase(Locale.ROOT)) {
+            "content" -> {
+                val output = File(
+                    reactApplicationContext.cacheDir,
+                    "inci_gallery_${System.nanoTime()}.img"
+                )
+                try {
+                    val input = reactApplicationContext.contentResolver.openInputStream(uri)
+                        ?: throw IllegalArgumentException("Nie można otworzyć content URI")
+                    input.use { source ->
+                        FileOutputStream(output).use { destination ->
+                            source.copyTo(destination)
+                        }
+                    }
+                    output.absolutePath
+                } catch (e: Exception) {
+                    output.delete()
+                    throw e
+                }
+            }
+            "file" -> uri.path ?: throw IllegalArgumentException("Niepoprawny file URI")
+            null -> uriString // biblioteka może zwrócić zwykłą ścieżkę /data/...
+            else -> throw IllegalArgumentException("Nieobsługiwany typ URI: ${uri.scheme}")
+        }
+    }
+
+    private fun detectIngredientsInternal(
+        imagePath: String,
+        previewWidth: Double,
+        previewHeight: Double,
+        photoOrientation: String,
+        fromGallery: Boolean,
         promise: Promise
     ) {
         var original: Bitmap? = null
@@ -76,10 +129,9 @@ class YoloModule(
         try {
             val cleanPath = imagePath.removePrefix("file://")
 
-            original = BitmapFactory.decodeFile(cleanPath)
-                ?: throw IllegalArgumentException(
-                    "Nie można odczytać zdjęcia"
-                )
+
+            val loaded = loadOrientedBitmap(cleanPath, photoOrientation)
+            original = loaded.bitmap
 
             val imageWidth = original.width
             val imageHeight = original.height
@@ -89,13 +141,6 @@ class YoloModule(
                     "Nieprawidłowy rozmiar podglądu"
                 )
             }
-
-            val frame = calculateFrame(
-                imageWidth,
-                imageHeight,
-                previewWidth.toFloat(),
-                previewHeight.toFloat()
-            )
 
             val environment = OrtEnvironment.getEnvironment()
 
@@ -121,7 +166,7 @@ class YoloModule(
                     )
                 }
 
-                if (detections.isEmpty()) {
+                if (detections.isEmpty() && !fromGallery) {
                     promise.reject(
                         "NO_DETECTION",
                         "Nie wykryto składu INCI"
@@ -129,26 +174,36 @@ class YoloModule(
                     return
                 }
 
+                val scanRegion = if (fromGallery) {
 
-             val insideFrame = detections.filter { detection ->
-                 detection.left >= frame.left &&
-                     detection.top >= frame.top &&
-                     detection.right <= frame.right &&
-                     detection.bottom <= frame.bottom
-             }
-
-                if (insideFrame.isEmpty()) {
-                    promise.reject(
-                        "OUTSIDE_FRAME",
-                        "Skład znajduje się poza ramką"
+                    Region(0, 0, imageWidth, imageHeight, "gallery_full")
+                } else {
+                    calculateScanRegion(
+                        imageWidth,
+                        imageHeight,
+                        previewWidth.toFloat(),
+                        previewHeight.toFloat()
                     )
-                    return
                 }
 
-                val best = selectBestDetection(insideFrame)
 
-                val marginX = best.width * 0.015f
-                val marginY = best.height * 0.02f
+                val inScanRegion = detections.filter { detection ->
+                    overlapFraction(detection, scanRegion) >= 0.20f
+                }
+                val candidates = if (inScanRegion.isNotEmpty()) {
+                    inScanRegion
+                } else {
+                    detections
+                }
+                val best = if (candidates.isEmpty()) {
+                    Detection(0f, 0f, imageWidth.toFloat(), imageHeight.toFloat(),
+                        0f, "gallery_no_detection_fallback")
+                } else {
+                    selectBestDetection(candidates)
+                }
+
+                val marginX = best.width * 0.08f
+                val marginY = best.height * 0.08f
 
                 val cropLeft = (best.left - marginX)
                     .roundToInt()
@@ -199,10 +254,49 @@ class YoloModule(
                     cropped.recycle()
                 }
 
+
+                val frameMarginX = (scanRegion.right - scanRegion.left) * 0.06f
+                val frameMarginY = (scanRegion.bottom - scanRegion.top) * 0.06f
+                val frameLeft = (scanRegion.left - frameMarginX).roundToInt()
+                    .coerceIn(0, imageWidth - 1)
+                val frameTop = (scanRegion.top - frameMarginY).roundToInt()
+                    .coerceIn(0, imageHeight - 1)
+                val frameRight = (scanRegion.right + frameMarginX).roundToInt()
+                    .coerceIn(frameLeft + 1, imageWidth)
+                val frameBottom = (scanRegion.bottom + frameMarginY).roundToInt()
+                    .coerceIn(frameTop + 1, imageHeight)
+
+                val frameCrop = Bitmap.createBitmap(
+                    original,
+                    frameLeft,
+                    frameTop,
+                    frameRight - frameLeft,
+                    frameBottom - frameTop
+                )
+                val frameCropFile = File(
+                    reactApplicationContext.cacheDir,
+                    "inci_frame_${System.currentTimeMillis()}.jpg"
+                )
+                try {
+                    FileOutputStream(frameCropFile).use { stream ->
+                        if (!frameCrop.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
+                            throw IllegalStateException("Nie udalo sie zapisac kadru")
+                        }
+                    }
+                } finally {
+                    frameCrop.recycle()
+                }
+
                 val response = Arguments.createMap()
 
                 response.putString("cropPath", cropFile.absolutePath)
+                response.putString("frameCropPath", frameCropFile.absolutePath)
+                response.putInt("detectionsInScanRegion", inScanRegion.size)
+                response.putInt("exifOrientation", loaded.exifOrientation)
+                response.putInt("rotationApplied", loaded.rotationDegrees)
+                response.putString("rotationSource", loaded.rotationSource)
                 response.putString("detectionSource", best.source)
+                response.putString("scanMode", if (fromGallery) "gallery" else "camera")
                 response.putDouble(
                     "confidence",
                     best.confidence.toDouble()
@@ -219,7 +313,6 @@ class YoloModule(
                 response.putInt("cropHeight", cropHeight)
 
                 response.putInt("detectionsFound", detections.size)
-                response.putInt("detectionsInsideFrame", insideFrame.size)
 
                 promise.resolve(response)
             }
@@ -235,30 +328,164 @@ class YoloModule(
         }
     }
 
-    private fun calculateFrame(
+    // aaryjne przygotowanie obrotow cropa dla OCR
+
+    @ReactMethod
+    fun rotateCrop(imagePath: String, degrees: Int, promise: Promise) {
+        var bitmap: Bitmap? = null
+        var rotated: Bitmap? = null
+        try {
+            if (degrees !in listOf(90, 180, 270)) {
+                throw IllegalArgumentException("Dozwolone obroty: 90, 180, 270")
+            }
+            bitmap = BitmapFactory.decodeFile(imagePath.removePrefix("file://"))
+                ?: throw IllegalArgumentException("Nie mozna odczytac cropa")
+            val sourceBitmap = bitmap
+            val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+            val rotatedBitmap = Bitmap.createBitmap(
+                sourceBitmap, 0, 0,
+                sourceBitmap.width, sourceBitmap.height,
+                matrix, true
+            )
+            rotated = rotatedBitmap
+            val file = File(
+                reactApplicationContext.cacheDir,
+                "inci_rot_${degrees}_${System.nanoTime()}.jpg"
+            )
+            FileOutputStream(file).use { stream ->
+                if (!rotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
+                    throw IllegalStateException("Blad zapisu obroconego cropa")
+                }
+            }
+            promise.resolve(file.absolutePath)
+        } catch (e: Exception) {
+            promise.reject("CROP_ROTATION_ERROR", "Nie udalo sie obrocic obrazu", e)
+        } finally {
+            if (rotated != null && rotated !== bitmap && !rotated.isRecycled) {
+                rotated.recycle()
+            }
+            if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+        }
+    }
+
+
+    private fun calculateScanRegion(
         imageWidth: Int,
         imageHeight: Int,
         previewWidth: Float,
         previewHeight: Float
-    ): Frame {
+    ): Region {
+        val scale = max(previewWidth / imageWidth, previewHeight / imageHeight)
+        val offsetX = (imageWidth * scale - previewWidth) / 2f
+        val offsetY = (imageHeight * scale - previewHeight) / 2f
 
-        val scale = max(
-            previewWidth / imageWidth,
-            previewHeight / imageHeight
+        val left = ((previewWidth * 0.05f + offsetX) / scale)
+            .roundToInt().coerceIn(0, imageWidth - 1)
+        val top = ((previewHeight * 0.10f + offsetY) / scale)
+            .roundToInt().coerceIn(0, imageHeight - 1)
+        val right = ((previewWidth * 0.95f + offsetX) / scale)
+            .roundToInt().coerceIn(left + 1, imageWidth)
+        val bottom = ((previewHeight * 0.90f + offsetY) / scale)
+            .roundToInt().coerceIn(top + 1, imageHeight)
+        return Region(left, top, right, bottom, "scan_frame")
+    }
+
+    private fun overlapFraction(detection: Detection, frame: Region): Float {
+        val overlapW = max(0f,
+            min(detection.right, frame.right.toFloat()) -
+                max(detection.left, frame.left.toFloat())
         )
-
-        val displayedWidth = imageWidth * scale
-        val displayedHeight = imageHeight * scale
-
-        val offsetX = (displayedWidth - previewWidth) / 2f
-        val offsetY = (displayedHeight - previewHeight) / 2f
-
-        return Frame(
-            left = (previewWidth * 0.10f + offsetX) / scale,
-            top = (previewHeight * 0.30f + offsetY) / scale,
-            right = (previewWidth * 0.90f + offsetX) / scale,
-            bottom = (previewHeight * 0.70f + offsetY) / scale
+        val overlapH = max(0f,
+            min(detection.bottom, frame.bottom.toFloat()) -
+                max(detection.top, frame.top.toFloat())
         )
+        return (overlapW * overlapH) / max(1f, detection.area)
+    }
+
+
+    private data class LoadedPhoto(
+        val bitmap: Bitmap,
+        val exifOrientation: Int,
+        val rotationDegrees: Int,
+        val rotationSource: String
+    )
+
+    private fun loadOrientedBitmap(
+        path: String,
+        photoOrientation: String
+    ): LoadedPhoto {
+        val raw = BitmapFactory.decodeFile(path)
+            ?: throw IllegalArgumentException("Nie mozna odczytac zdjecia")
+
+        try {
+            val exifOrientation = try {
+                ExifInterface(path).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_UNDEFINED
+                )
+            } catch (_: Exception) {
+                ExifInterface.ORIENTATION_UNDEFINED
+            }
+
+            var degrees = 0
+            var flipped = false
+            var source = "exif"
+
+            when (exifOrientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> degrees = 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> degrees = 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> degrees = 270
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> flipped = true
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                    degrees = 180
+                    flipped = true
+                }
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    degrees = 90
+                    flipped = true
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    degrees = 270
+                    flipped = true
+                }
+                else -> {
+
+                    source = "photoOrientation-fallback"
+                    when {
+                        photoOrientation == "portrait" && raw.width > raw.height ->
+                            degrees = 90
+                        photoOrientation == "portrait-upside-down" && raw.width > raw.height ->
+                            degrees = 270
+                        photoOrientation == "landscape-left" && raw.height > raw.width ->
+                            degrees = 270
+                        photoOrientation == "landscape-right" && raw.height > raw.width ->
+                            degrees = 90
+                        else -> {
+                            degrees = 0
+                            source = "pixels-already-oriented"
+                        }
+                    }
+                }
+            }
+
+            if (degrees == 0 && !flipped) {
+                return LoadedPhoto(raw, exifOrientation, 0, source)
+            }
+
+            val matrix = Matrix()
+            if (flipped) matrix.postScale(-1f, 1f)
+            if (degrees != 0) matrix.postRotate(degrees.toFloat())
+
+            val corrected = Bitmap.createBitmap(
+                raw, 0, 0, raw.width, raw.height, matrix, true
+            )
+            if (corrected !== raw) raw.recycle()
+
+            return LoadedPhoto(corrected, exifOrientation, degrees, source)
+        } catch (e: Exception) {
+            if (!raw.isRecycled) raw.recycle()
+            throw e
+        }
     }
 
     private fun createRegions(
@@ -457,9 +684,8 @@ class YoloModule(
                                     continue
                                 }
 
-                                // Wykrycia z fragmentów obrazu mogą być ucięte.
-                                // Sprawdzamy, czy ramka YOLO dotyka wewnętrznej
-                                // krawędzi fragmentu, poza którą istnieje dalsza część zdjęcia.
+
+                                //  czy ramka YOLO dotyka wewnętrznej krawędzi fragmentu poza którą istnieje dalsza część zdjęcia
 
                                 if (region.name != "full") {
                                     val tolerance = 5f

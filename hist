@@ -1,0 +1,16 @@
+  855  npm start
+  856  npm run android
+  857  cd chapters
+  858  cat *.tex > all.txt
+  859  latexmk -lualatex
+  860  npm start
+  861  cd ..
+  862  cd untitled/android
+  863  ./gradlew clean
+  864  cd ..
+  865  npm run android
+  866  adb devices
+  867  adb reverse tcp:8081 tcp:8081
+  868  npm run android
+  869  latexmk -lualatex
+  870  latexmk -lualatex
